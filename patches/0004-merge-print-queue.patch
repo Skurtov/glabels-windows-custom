@@ -1,0 +1,1688 @@
+Add a print queue to the Merge page: print checked records with a copy count each.
+
+The Merge page gains a "Print queue" panel below the Records list (the two
+are in a splitter, so the divider can be dragged).  It lists the records
+that are checked in the Records list, in order, each with a Copies box
+(default 1), and has a Print button.
+
+  * The queue follows the checkboxes live: check or uncheck a record above and
+    it appears in or leaves the queue.  The Records filter does not change it.
+  * Copies: click the arrows, or click the number and type (1 to 99999).
+    Values save as you type.  A record keeps its count if it is unchecked
+    and checked again, and on Reload (matched by primary key, as the
+    selection is).  A different source starts again at 1.  "Reset copies"
+    sets every record back to 1.
+  * "N records, M labels total" is shown next to the Print button.
+  * Print prints straight away, using the destination printer and the
+    "Start on label", outline, crop mark and reverse options currently set
+    on the Print page.  "Print to file (PDF)" asks for a file name as usual.
+    Labels are printed in queue order, each record's copies together
+    (A, A, A, B, B, C ...), contiguously from the start label; the Print
+    page's own Copies / collate / group options do not apply to the queue.
+  * The Print page itself is unchanged and still prints each checked record
+    "Copies" times.
+  * The panel is hidden when there is no merge source.
+
+Implementation:
+  * model::PageRenderer gains setPrintQueue( QList<QueueItem> ), QueueItem =
+    { merge::Record, nCopies }.  While a queue is set, nItems/nPages and page
+    rendering use it instead of the selected records and copy settings.
+    User variables count per item and per copy and reset per record, as for
+    un-collated merge copies.  An empty queue restores normal behaviour.
+  * PrintView gains printQueue( queue ), which configures a temporary
+    renderer from the page's current options; the destination / PDF code is
+    shared with the Print button via printTo().
+  * New glabels/PrintQueueModel.{hpp,cpp}: the queue table model, and a
+    delegate that paints a spin box in each Copies cell (no widget per row,
+    so 20,000 records stay fast) and opens a real QSpinBox for typing.
+  * MergeView emits printQueueRequested( queue ); MainWindow connects it to
+    PrintView::printQueue.
+  * New TestPageRenderer unit test (queue item/page counts and which label
+    positions are printed, including a start offset and multi-page counts).
+  * No change to the file format.  Copy counts are not saved in the
+    .glabels file.
+
+glabels_C.ts is deliberately not touched; new strings show in English until
+the maintainer next runs lupdate.
+
+Removable if upstream adds an equivalent per-record copies feature.
+
+diff --git a/glabels/CMakeLists.txt b/glabels/CMakeLists.txt
+index 0916d48..ff4f2bb 100644
+--- a/glabels/CMakeLists.txt
++++ b/glabels/CMakeLists.txt
+@@ -24,6 +24,7 @@ set (glabels_sources
+   MainWindow.cpp
+   MergeTableModel.cpp
+   MergeView.cpp
++  PrintQueueModel.cpp
+   MiniPreviewPixmap.cpp
+   NotebookUtil.cpp
+   ObjectEditor.cpp
+@@ -63,6 +64,7 @@ set (glabels_qobject_headers
+   MainWindow.hpp
+   MergeTableModel.hpp
+   MergeView.hpp
++  PrintQueueModel.hpp
+   ObjectEditor.hpp
+   PreferencesDialog.hpp
+   PrinterMonitor.hpp
+diff --git a/glabels/MainWindow.cpp b/glabels/MainWindow.cpp
+index 0a65d14..1e8034a 100644
+--- a/glabels/MainWindow.cpp
++++ b/glabels/MainWindow.cpp
+@@ -855,6 +855,9 @@ namespace glabels
+         {
+                 mPrintView = new PrintView();
+ 
++                // The Merge page's print queue prints with the Print page's current settings
++                connect( mMergeView, &MergeView::printQueueRequested, mPrintView, &PrintView::printQueue );
++
+                 return mPrintView;
+         }
+ 
+diff --git a/glabels/MergeView.cpp b/glabels/MergeView.cpp
+index fc6c821..1a0810e 100644
+--- a/glabels/MergeView.cpp
++++ b/glabels/MergeView.cpp
+@@ -22,6 +22,7 @@
+ #include "MergeView.hpp"
+ 
+ #include "MergeTableModel.hpp"
++#include "PrintQueueModel.hpp"
+ 
+ #include "merge/Factory.hpp"
+ 
+@@ -30,8 +31,12 @@
+ #include <QDebug>
+ #include <QFileDialog>
+ #include <QFileInfo>
++#include <QHeaderView>
+ #include <QRegularExpression>
+ #include <QSortFilterProxyModel>
++#include <QStyleOptionViewItem>
++
++#include <algorithm>
+ 
+ 
+ namespace glabels
+@@ -96,7 +101,7 @@ namespace glabels
+         ///
+         MergeView::MergeView( QWidget *parent )
+                 : QWidget(parent), mModel(nullptr), mUndoRedoModel(nullptr), mOldFormatComboIndex(0),
+-                  mTableModel(nullptr), mFilterModel(nullptr)
++                  mTableModel(nullptr), mFilterModel(nullptr), mQueueModel(nullptr)
+         {
+                 setupUi( this );
+ 
+@@ -104,6 +109,20 @@ namespace glabels
+ 
+                 mMergeFormatNames = merge::Factory::nameList();
+                 formatCombo->addItems( mMergeFormatNames );
++
++                // Print queue
++                recordsSplitter->setStretchFactor( 0, 3 );
++                recordsSplitter->setStretchFactor( 1, 2 );
++
++                printQueueTableView->setItemDelegateForColumn( PrintQueueModel::COPIES_COLUMN,
++                                                               new PrintQueueCopiesDelegate( this ) );
++                printQueueTableView->verticalHeader()->setSectionResizeMode( QHeaderView::Fixed );
++                printQueueTableView->verticalHeader()->setDefaultSectionSize(
++                        std::max( printQueueTableView->verticalHeader()->defaultSectionSize(),
++                                  PrintQueueCopiesDelegate().sizeHint( QStyleOptionViewItem(), QModelIndex() ).height() ) );
++
++                connect( resetCopiesButton, &QPushButton::clicked, this, &MergeView::onResetCopiesButtonClicked );
++                connect( printQueueButton, &QPushButton::clicked, this, &MergeView::onPrintQueueButtonClicked );
+         }
+ 
+ 
+@@ -172,7 +191,20 @@ namespace glabels
+                 QString fn = model::FileUtil::makeRelativeIfInDir( mModel->dir(), mModel->merge()->source() );
+                 locationLineEdit->setText( fn );
+ 
++                // Reloading the same source keeps the print queue's copy counts, matched by
++                // primary key like the selection; a different source starts again at 1
++                QHash<QString,int> keptCopies;
++                if ( mQueueModel && (mModel->merge()->source() == mQueueSource) )
++                {
++                        keptCopies = mQueueModel->copiesByKey();
++                }
++
+                 resetRecordsTable();
++
++                if ( !keptCopies.isEmpty() )
++                {
++                        mQueueModel->setCopiesByKey( keptCopies );
++                }
+         }
+ 
+ 
+@@ -183,6 +215,7 @@ namespace glabels
+         {
+                 auto* oldFilterModel = mFilterModel;
+                 auto* oldTableModel  = mTableModel;
++                auto* oldQueueModel  = mQueueModel;
+ 
+                 mTableModel  = new MergeTableModel( mModel->merge(), this );
+                 mFilterModel = new MergeFilterProxyModel( this );
+@@ -192,11 +225,83 @@ namespace glabels
+                 recordsTableView->setModel( mFilterModel );
+                 recordsTableView->resizeColumnsToContents();
+ 
+-                // Only release the previous models once the view no longer uses them
++                // Print queue: 1 copy per record (onMergeSourceChanged() carries counts over on reload)
++                mQueueModel = new PrintQueueModel( mModel->merge(), this );
++                mQueueSource = mModel->merge()->source();
++                connect( mQueueModel, &PrintQueueModel::totalChanged, this, &MergeView::updatePrintQueueTotal );
++                connect( mQueueModel, &QAbstractItemModel::modelAboutToBeReset, this, [this]() {
++                        // Close an open copies box before its row goes away (its value is
++                        // already saved: the box saves as you type)
++                        printQueueTableView->setCurrentIndex( QModelIndex() );
++                } );
++                printQueueTableView->setModel( mQueueModel );
++                printQueueTableView->resizeColumnsToContents();
++                printQueueTableView->setColumnWidth( PrintQueueModel::COPIES_COLUMN,
++                        std::max( printQueueTableView->columnWidth( PrintQueueModel::COPIES_COLUMN ),
++                                  PrintQueueCopiesDelegate().sizeHint( QStyleOptionViewItem(), QModelIndex() ).width() ) );
++                printQueueGroup->setVisible( !mModel->merge()->keys().empty() );
++
++                // Only release the previous models once the views no longer use them
+                 delete oldFilterModel;
+                 delete oldTableModel;
++                delete oldQueueModel;
+ 
+                 updateFilterCount();
++                updatePrintQueueTotal();
++        }
++
++
++        ///
++        /// Update the print queue total and Print button
++        ///
++        void MergeView::updatePrintQueueTotal()
++        {
++                int nRecords = mQueueModel ? mQueueModel->rowCount() : 0;
++                int nLabels  = mQueueModel ? mQueueModel->totalCopies() : 0;
++
++                if ( nRecords == 0 )
++                {
++                        printQueueTotalLabel->setText( tr("No records checked") );
++                }
++                else
++                {
++                        QString records = (nRecords == 1) ? tr("1 record") : tr("%1 records").arg( nRecords );
++                        QString labels  = (nLabels == 1)  ? tr("1 label")  : tr("%1 labels").arg( nLabels );
++                        printQueueTotalLabel->setText( tr("%1, %2 total").arg( records, labels ) );
++                }
++
++                printQueueButton->setEnabled( nLabels > 0 );
++                resetCopiesButton->setEnabled( nLabels > nRecords );
++        }
++
++
++        ///
++        /// Reset copies button clicked handler
++        ///
++        void MergeView::onResetCopiesButtonClicked()
++        {
++                if ( mQueueModel )
++                {
++                        mQueueModel->resetAllCopies();
++                }
++        }
++
++
++        ///
++        /// Print queue button clicked handler
++        ///
++        void MergeView::onPrintQueueButtonClicked()
++        {
++                if ( !mQueueModel )
++                {
++                        return;
++                }
++
++                auto queue = mQueueModel->queue();
++                if ( !queue.isEmpty() )
++                {
++                        emit printQueueRequested( queue );
++                }
+         }
+ 
+ 
+diff --git a/glabels/MergeView.hpp b/glabels/MergeView.hpp
+index 2051238..dab7ff9 100644
+--- a/glabels/MergeView.hpp
++++ b/glabels/MergeView.hpp
+@@ -25,6 +25,7 @@
+ #include "ui_MergeView.h"
+ 
+ #include "model/Model.hpp"
++#include "model/PageRenderer.hpp"
+ 
+ #include "merge/Merge.hpp"
+ 
+@@ -36,6 +37,7 @@ namespace glabels
+         class UndoRedoModel;
+         class MergeTableModel;
+         class MergeFilterProxyModel;
++        class PrintQueueModel;
+ 
+ 
+         ///
+@@ -60,6 +62,15 @@ namespace glabels
+                 void setModel( model::Model* model, UndoRedoModel* undoRedoModel );
+ 
+ 
++                /////////////////////////////////
++                // Signals
++                /////////////////////////////////
++        signals:
++                // The print queue's Print button was clicked: print these records, each
++                // nCopies times (connected to PrintView::printQueue by the main window)
++                void printQueueRequested( const QList<model::PageRenderer::QueueItem>& queue );
++
++
+                 /////////////////////////////////
+                 // Slots
+                 /////////////////////////////////
+@@ -75,6 +86,9 @@ namespace glabels
+                 void onUnselectShownButtonClicked();
+                 void onFilterTextChanged();
+                 void onReloadButtonClicked();
++                void onResetCopiesButtonClicked();
++                void onPrintQueueButtonClicked();
++                void updatePrintQueueTotal();
+ 
+ 
+                 /////////////////////////////////
+@@ -106,6 +120,8 @@ namespace glabels
+ 
+                 MergeTableModel*       mTableModel;
+                 MergeFilterProxyModel* mFilterModel;
++                PrintQueueModel*       mQueueModel;
++                QString                mQueueSource;
+ 
+         };
+ 
+diff --git a/glabels/PrintQueueModel.cpp b/glabels/PrintQueueModel.cpp
+new file mode 100644
+index 0000000..a392322
+--- /dev/null
++++ b/glabels/PrintQueueModel.cpp
+@@ -0,0 +1,572 @@
++//  PrintQueueModel.cpp
++//
++//  Copyright (C) 2026  gLabels-qt contributors
++//
++//  This file is part of gLabels-qt.
++//
++//  gLabels-qt is free software: you can redistribute it and/or modify
++//  it under the terms of the GNU General Public License as published by
++//  the Free Software Foundation, either version 3 of the License, or
++//  (at your option) any later version.
++//
++//  gLabels-qt is distributed in the hope that it will be useful,
++//  but WITHOUT ANY WARRANTY; without even the implied warranty of
++//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++//  GNU General Public License for more details.
++//
++//  You should have received a copy of the GNU General Public License
++//  along with gLabels-qt.  If not, see <http://www.gnu.org/licenses/>.
++//
++
++
++#include "PrintQueueModel.hpp"
++
++#include <QAbstractItemView>
++#include <QApplication>
++#include <QMouseEvent>
++#include <QPainter>
++#include <QSignalBlocker>
++#include <QSpinBox>
++#include <QStyle>
++#include <QStyleOptionSpinBox>
++
++#include <algorithm>
++
++
++namespace glabels
++{
++
++        namespace
++        {
++                const QChar NEWLINE_CHAR = QChar(0x23CE);
++        }
++
++
++        ///
++        /// Constructor
++        ///
++        PrintQueueModel::PrintQueueModel( merge::Merge* merge, QObject* parent )
++                : QAbstractTableModel( parent ),
++                  mMerge( merge )
++        {
++                // Same column order as the records table: primary key first
++                mDisplayKeys.push_back( mMerge->primaryKey() );
++                for ( auto& key : mMerge->keys() )
++                {
++                        if ( key != mMerge->primaryKey() )
++                        {
++                                mDisplayKeys.push_back( key );
++                        }
++                }
++
++                rebuildRows();
++
++                connect( mMerge, &merge::Merge::selectionChanged,
++                         this, &PrintQueueModel::onSelectionChanged );
++        }
++
++
++        ///
++        /// Row count
++        ///
++        int PrintQueueModel::rowCount( const QModelIndex& parent ) const
++        {
++                return parent.isValid() ? 0 : mRows.size();
++        }
++
++
++        ///
++        /// Column count
++        ///
++        int PrintQueueModel::columnCount( const QModelIndex& parent ) const
++        {
++                return parent.isValid() ? 0 : mDisplayKeys.size() + 1;
++        }
++
++
++        ///
++        /// Header data
++        ///
++        QVariant PrintQueueModel::headerData( int section, Qt::Orientation orientation, int role ) const
++        {
++                if ( orientation == Qt::Vertical )
++                {
++                        // Record number in the merge source (1-based), as in the records table
++                        if ( (role == Qt::DisplayRole) && (section >= 0) && (section < mRows.size()) )
++                        {
++                                return mRows[section] + 1;
++                        }
++                        return QVariant();
++                }
++
++                if ( role != Qt::DisplayRole )
++                {
++                        return QVariant();
++                }
++
++                if ( section == COPIES_COLUMN )
++                {
++                        return tr("Copies");
++                }
++
++                if ( (section > 0) && (section <= mDisplayKeys.size()) )
++                {
++                        return mDisplayKeys[ section - 1 ];
++                }
++
++                return QVariant();
++        }
++
++
++        ///
++        /// Data
++        ///
++        QVariant PrintQueueModel::data( const QModelIndex& index, int role ) const
++        {
++                if ( !index.isValid() || (index.row() >= mRows.size()) || (index.column() > mDisplayKeys.size()) )
++                {
++                        return QVariant();
++                }
++
++                if ( index.column() == COPIES_COLUMN )
++                {
++                        if ( (role == Qt::DisplayRole) || (role == Qt::EditRole) )
++                        {
++                                return copies( index.row() );
++                        }
++                        if ( role == Qt::ToolTipRole )
++                        {
++                                return tr("Number of copies of this record to print");
++                        }
++                        return QVariant();
++                }
++
++                if ( role == Qt::DisplayRole )
++                {
++                        const auto& record = mMerge->recordList()[ mRows[index.row()] ];
++                        const auto& key = mDisplayKeys[ index.column() - 1 ];
++
++                        if ( record.contains( key ) )
++                        {
++                                return QString( record[ key ] ).replace( '\n', NEWLINE_CHAR );
++                        }
++                }
++
++                return QVariant();
++        }
++
++
++        ///
++        /// Set data
++        ///
++        bool PrintQueueModel::setData( const QModelIndex& index, const QVariant& value, int role )
++        {
++                if ( !index.isValid() || (index.column() != COPIES_COLUMN) || (role != Qt::EditRole) ||
++                     (index.row() >= mRows.size()) )
++                {
++                        return false;
++                }
++
++                bool ok = false;
++                int nCopies = value.toInt( &ok );
++                if ( !ok )
++                {
++                        return false;
++                }
++
++                setCopies( index.row(), nCopies );
++                return true;
++        }
++
++
++        ///
++        /// Flags
++        ///
++        Qt::ItemFlags PrintQueueModel::flags( const QModelIndex& index ) const
++        {
++                if ( !index.isValid() )
++                {
++                        return Qt::NoItemFlags;
++                }
++
++                if ( index.column() == COPIES_COLUMN )
++                {
++                        return Qt::ItemIsEnabled | Qt::ItemIsEditable;
++                }
++
++                return Qt::ItemIsEnabled;
++        }
++
++
++        ///
++        /// Copies of row
++        ///
++        int PrintQueueModel::copies( int row ) const
++        {
++                if ( (row < 0) || (row >= mRows.size()) )
++                {
++                        return 0;
++                }
++                return mCopies.value( mRows[row], 1 );
++        }
++
++
++        ///
++        /// Set copies of row (clamped to MIN_COPIES..MAX_COPIES)
++        ///
++        void PrintQueueModel::setCopies( int row, int nCopies )
++        {
++                if ( (row < 0) || (row >= mRows.size()) )
++                {
++                        return;
++                }
++
++                nCopies = std::clamp( nCopies, MIN_COPIES, MAX_COPIES );
++                if ( nCopies == copies( row ) )
++                {
++                        return;
++                }
++
++                if ( nCopies == 1 )
++                {
++                        mCopies.remove( mRows[row] );
++                }
++                else
++                {
++                        mCopies.insert( mRows[row], nCopies );
++                }
++
++                auto i = index( row, COPIES_COLUMN );
++                emit dataChanged( i, i );
++                emit totalChanged();
++        }
++
++
++        ///
++        /// Set every record back to 1 copy
++        ///
++        void PrintQueueModel::resetAllCopies()
++        {
++                if ( mCopies.isEmpty() )
++                {
++                        return;
++                }
++
++                mCopies.clear();
++                if ( !mRows.isEmpty() )
++                {
++                        emit dataChanged( index( 0, COPIES_COLUMN ), index( mRows.size() - 1, COPIES_COLUMN ) );
++                }
++                emit totalChanged();
++        }
++
++
++        ///
++        /// Total number of labels in the queue
++        ///
++        int PrintQueueModel::totalCopies() const
++        {
++                int total = 0;
++                for ( int row = 0; row < mRows.size(); row++ )
++                {
++                        total += copies( row );
++                }
++                return total;
++        }
++
++
++        ///
++        /// Copy counts other than 1, by primary key value
++        ///
++        QHash<QString,int> PrintQueueModel::copiesByKey() const
++        {
++                QHash<QString,int> result;
++                const auto& records = mMerge->recordList();
++                for ( auto it = mCopies.constBegin(); it != mCopies.constEnd(); ++it )
++                {
++                        if ( it.key() < records.size() )
++                        {
++                                result.insert( records[ it.key() ].value( mMerge->primaryKey() ), it.value() );
++                        }
++                }
++                return result;
++        }
++
++
++        ///
++        /// Apply copy counts by primary key value
++        ///
++        void PrintQueueModel::setCopiesByKey( const QHash<QString,int>& copies )
++        {
++                beginResetModel();
++
++                mCopies.clear();
++                const auto& records = mMerge->recordList();
++                for ( int i = 0; i < records.size(); i++ )
++                {
++                        auto it = copies.constFind( records[i].value( mMerge->primaryKey() ) );
++                        if ( (it != copies.constEnd()) && (it.value() != 1) )
++                        {
++                                mCopies.insert( i, std::clamp( it.value(), MIN_COPIES, MAX_COPIES ) );
++                        }
++                }
++
++                endResetModel();
++                emit totalChanged();
++        }
++
++
++        ///
++        /// The queue as renderer items, in record order
++        ///
++        QList<model::PageRenderer::QueueItem> PrintQueueModel::queue() const
++        {
++                QList<model::PageRenderer::QueueItem> items;
++                for ( int row = 0; row < mRows.size(); row++ )
++                {
++                        items.append( { mMerge->recordList()[ mRows[row] ], copies( row ) } );
++                }
++                return items;
++        }
++
++
++        ///
++        /// Selection changed handler
++        ///
++        void PrintQueueModel::onSelectionChanged()
++        {
++                beginResetModel();
++                rebuildRows();
++                endResetModel();
++
++                emit totalChanged();
++        }
++
++
++        ///
++        /// Rebuild row list from current selection.  Copy counts are kept per record, so a
++        /// record that is unchecked and checked again keeps its count.
++        ///
++        void PrintQueueModel::rebuildRows()
++        {
++                mRows.clear();
++
++                const auto& records = mMerge->recordList();
++                for ( int i = 0; i < records.size(); i++ )
++                {
++                        if ( records[i].isSelected() )
++                        {
++                                mRows.append( i );
++                        }
++                }
++        }
++
++
++        ///////////////////////////////////////////////////////////////////////////
++        // PrintQueueCopiesDelegate
++        ///////////////////////////////////////////////////////////////////////////
++
++        namespace
++        {
++                QStyle* styleOf( const QStyleOptionViewItem& option )
++                {
++                        return option.widget ? option.widget->style() : QApplication::style();
++                }
++
++
++                // The option is built at the origin (0,0): styles report sub-control
++                // rectangles relative to the spin box, so callers translate by the cell offset
++                QStyleOptionSpinBox spinOption( const QStyleOptionViewItem& option, const QRect& rect, int value )
++                {
++                        QStyleOptionSpinBox spin;
++                        spin.rect          = QRect( QPoint( 0, 0 ), rect.size() );
++                        spin.palette       = option.palette;
++                        spin.direction     = option.direction;
++                        spin.fontMetrics   = option.fontMetrics;
++                        spin.state         = QStyle::State_Enabled | QStyle::State_Active;
++                        spin.frame         = true;
++                        spin.buttonSymbols = QAbstractSpinBox::UpDownArrows;
++                        spin.subControls   = QStyle::SC_SpinBoxFrame | QStyle::SC_SpinBoxEditField |
++                                             QStyle::SC_SpinBoxUp | QStyle::SC_SpinBoxDown;
++                        spin.stepEnabled   = QAbstractSpinBox::StepNone;
++                        if ( value < PrintQueueModel::MAX_COPIES )
++                        {
++                                spin.stepEnabled |= QAbstractSpinBox::StepUpEnabled;
++                        }
++                        if ( value > PrintQueueModel::MIN_COPIES )
++                        {
++                                spin.stepEnabled |= QAbstractSpinBox::StepDownEnabled;
++                        }
++                        return spin;
++                }
++        }
++
++
++        PrintQueueCopiesDelegate::PrintQueueCopiesDelegate( QObject* parent )
++                : QStyledItemDelegate( parent )
++        {
++        }
++
++
++        QRect PrintQueueCopiesDelegate::spinRect( const QStyleOptionViewItem& option )
++        {
++                return option.rect.adjusted( 3, 2, -3, -2 );
++        }
++
++
++        void PrintQueueCopiesDelegate::paint( QPainter* painter,
++                                              const QStyleOptionViewItem& option,
++                                              const QModelIndex& index ) const
++        {
++                int value = index.data( Qt::EditRole ).toInt();
++
++                QStyle* style = styleOf( option );
++                QRect rect = spinRect( option );
++                QStyleOptionSpinBox spin = spinOption( option, rect, value );
++
++                painter->save();
++                painter->translate( rect.topLeft() );
++
++                // Field background, then the frame and arrows, then the number
++                QRect field = style->subControlRect( QStyle::CC_SpinBox, &spin, QStyle::SC_SpinBoxEditField, option.widget );
++                painter->fillRect( spin.rect, option.palette.brush( QPalette::Base ) );
++                style->drawComplexControl( QStyle::CC_SpinBox, &spin, painter, option.widget );
++
++                painter->setPen( option.palette.color( QPalette::Text ) );
++                painter->drawText( field.adjusted( 3, 0, -3, 0 ), Qt::AlignVCenter | Qt::AlignRight, QString::number( value ) );
++
++                painter->restore();
++        }
++
++
++        QSize PrintQueueCopiesDelegate::sizeHint( const QStyleOptionViewItem& option,
++                                                  const QModelIndex& index ) const
++        {
++                // Measured once: the same for every row
++                static const QSize size = []() {
++                        QSpinBox probe;
++                        probe.setRange( PrintQueueModel::MIN_COPIES, PrintQueueModel::MAX_COPIES );
++                        QSize hint = probe.sizeHint();
++                        return QSize( hint.width() + 6, hint.height() + 4 );
++                }();
++                return size;
++        }
++
++
++        QWidget* PrintQueueCopiesDelegate::createEditor( QWidget* parent,
++                                                         const QStyleOptionViewItem& option,
++                                                         const QModelIndex& index ) const
++        {
++                auto* spin = new QSpinBox( parent );
++                spin->setRange( PrintQueueModel::MIN_COPIES, PrintQueueModel::MAX_COPIES );
++                spin->setAlignment( Qt::AlignRight | Qt::AlignVCenter );
++                spin->setAccelerated( true );
++
++                // Save each change straight away, so nothing typed is lost if the queue
++                // changes or Print is pressed while the box is still open
++                auto* self = const_cast<PrintQueueCopiesDelegate*>( this );
++                connect( spin, &QSpinBox::valueChanged, self, [self, spin]() { emit self->commitData( spin ); } );
++
++                return spin;
++        }
++
++
++        void PrintQueueCopiesDelegate::setEditorData( QWidget* editor, const QModelIndex& index ) const
++        {
++                auto* spin = qobject_cast<QSpinBox*>( editor );
++                if ( !spin )
++                {
++                        return;
++                }
++
++                // Called when the editor opens, and again after each saved change: only
++                // (re)set the value if it differs, so typing is not interrupted
++                int value = index.data( Qt::EditRole ).toInt();
++                bool opening = !spin->property( "glabelsOpened" ).toBool();
++                if ( opening || (spin->value() != value) )
++                {
++                        // Loading the model's own value is not a change to save
++                        QSignalBlocker blocker( spin );
++                        spin->setValue( value );
++                }
++                if ( opening )
++                {
++                        spin->selectAll();
++                        spin->setProperty( "glabelsOpened", true );
++                }
++        }
++
++
++        void PrintQueueCopiesDelegate::setModelData( QWidget* editor,
++                                                     QAbstractItemModel* model,
++                                                     const QModelIndex& index ) const
++        {
++                auto* spin = qobject_cast<QSpinBox*>( editor );
++                if ( spin )
++                {
++                        spin->interpretText();
++                        model->setData( index, spin->value(), Qt::EditRole );
++                }
++        }
++
++
++        void PrintQueueCopiesDelegate::updateEditorGeometry( QWidget* editor,
++                                                             const QStyleOptionViewItem& option,
++                                                             const QModelIndex& index ) const
++        {
++                editor->setGeometry( spinRect( option ) );
++        }
++
++
++        bool PrintQueueCopiesDelegate::editorEvent( QEvent* event,
++                                                    QAbstractItemModel* model,
++                                                    const QStyleOptionViewItem& option,
++                                                    const QModelIndex& index )
++        {
++                if ( (event->type() == QEvent::MouseButtonPress) || (event->type() == QEvent::MouseButtonDblClick) )
++                {
++                        auto* mouseEvent = static_cast<QMouseEvent*>( event );
++                        if ( mouseEvent->button() != Qt::LeftButton )
++                        {
++                                return QStyledItemDelegate::editorEvent( event, model, option, index );
++                        }
++
++                        int value = index.data( Qt::EditRole ).toInt();
++
++                        QStyle* style = styleOf( option );
++                        QRect rect = spinRect( option );
++                        QStyleOptionSpinBox spin = spinOption( option, rect, value );
++                        QPoint pos = mouseEvent->position().toPoint();
++
++                        QRect up   = style->subControlRect( QStyle::CC_SpinBox, &spin, QStyle::SC_SpinBoxUp, option.widget )
++                                        .translated( rect.topLeft() );
++                        QRect down = style->subControlRect( QStyle::CC_SpinBox, &spin, QStyle::SC_SpinBoxDown, option.widget )
++                                        .translated( rect.topLeft() );
++
++                        if ( up.contains( pos ) )
++                        {
++                                model->setData( index, value + 1, Qt::EditRole );
++                                return true;
++                        }
++                        if ( down.contains( pos ) )
++                        {
++                                model->setData( index, value - 1, Qt::EditRole );
++                                return true;
++                        }
++
++                        if ( (event->type() == QEvent::MouseButtonPress) && spinRect( option ).contains( pos ) )
++                        {
++                                // Clicking the number opens a real spin box for typing
++                                if ( auto* view = qobject_cast<QAbstractItemView*>( const_cast<QWidget*>( option.widget ) ) )
++                                {
++                                        view->setCurrentIndex( index );
++                                        view->edit( index );
++                                        return true;
++                                }
++                        }
++                }
++
++                return QStyledItemDelegate::editorEvent( event, model, option, index );
++        }
++
++}
+diff --git a/glabels/PrintQueueModel.hpp b/glabels/PrintQueueModel.hpp
+new file mode 100644
+index 0000000..d3cded7
+--- /dev/null
++++ b/glabels/PrintQueueModel.hpp
+@@ -0,0 +1,166 @@
++//  PrintQueueModel.hpp
++//
++//  Copyright (C) 2026  gLabels-qt contributors
++//
++//  This file is part of gLabels-qt.
++//
++//  gLabels-qt is free software: you can redistribute it and/or modify
++//  it under the terms of the GNU General Public License as published by
++//  the Free Software Foundation, either version 3 of the License, or
++//  (at your option) any later version.
++//
++//  gLabels-qt is distributed in the hope that it will be useful,
++//  but WITHOUT ANY WARRANTY; without even the implied warranty of
++//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++//  GNU General Public License for more details.
++//
++//  You should have received a copy of the GNU General Public License
++//  along with gLabels-qt.  If not, see <http://www.gnu.org/licenses/>.
++//
++
++#ifndef PrintQueueModel_hpp
++#define PrintQueueModel_hpp
++
++
++#include "merge/Merge.hpp"
++#include "model/PageRenderer.hpp"
++
++#include <QAbstractTableModel>
++#include <QHash>
++#include <QList>
++#include <QStyledItemDelegate>
++
++
++namespace glabels
++{
++
++        ///
++        /// Print queue model: the selected merge records, each with a number of copies.
++        ///
++        /// Column 0 holds the number of copies (editable, default 1); the other columns
++        /// show the record's fields.  The vertical header shows each record's number in
++        /// the merge source.  The list follows the record selection of the merge.
++        ///
++        class PrintQueueModel : public QAbstractTableModel
++        {
++                Q_OBJECT
++
++                /////////////////////////////////
++                // Life Cycle
++                /////////////////////////////////
++        public:
++                PrintQueueModel( merge::Merge* merge, QObject* parent = nullptr );
++
++
++                /////////////////////////////////
++                // Constants
++                /////////////////////////////////
++        public:
++                static constexpr int COPIES_COLUMN = 0;
++                static constexpr int MIN_COPIES = 1;
++                static constexpr int MAX_COPIES = 99999;
++
++
++                /////////////////////////////////
++                // Public methods
++                /////////////////////////////////
++        public:
++                int rowCount( const QModelIndex& parent = QModelIndex() ) const override;
++                int columnCount( const QModelIndex& parent = QModelIndex() ) const override;
++
++                QVariant headerData( int section, Qt::Orientation orientation, int role = Qt::DisplayRole ) const override;
++                QVariant data( const QModelIndex& index, int role = Qt::DisplayRole ) const override;
++                bool setData( const QModelIndex& index, const QVariant& value, int role = Qt::EditRole ) override;
++                Qt::ItemFlags flags( const QModelIndex& index ) const override;
++
++                int  copies( int row ) const;
++                void setCopies( int row, int nCopies );
++                void resetAllCopies();
++
++                int totalCopies() const;
++
++                // Copy counts other than 1, by the records' primary key value, so they can be
++                // carried over when the same source is reloaded (as the selection is)
++                QHash<QString,int> copiesByKey() const;
++                void setCopiesByKey( const QHash<QString,int>& copies );
++
++                QList<model::PageRenderer::QueueItem> queue() const;
++
++
++                /////////////////////////////////
++                // Signals
++                /////////////////////////////////
++        signals:
++                void totalChanged();
++
++
++                /////////////////////////////////
++                // Private slots
++                /////////////////////////////////
++        private slots:
++                void onSelectionChanged();
++
++
++                /////////////////////////////////
++                // Private Members
++                /////////////////////////////////
++        private:
++                void rebuildRows();
++
++                merge::Merge*    mMerge;
++                QStringList      mDisplayKeys;
++
++                QList<int>       mRows;     // row -> index into the merge record list
++                QHash<int,int>   mCopies;   // record index -> copies, only where not 1
++
++        };
++
++
++        ///
++        /// Draws a spin box in each cell of the copies column without creating a widget per
++        /// row, so the queue stays fast with thousands of records.  Clicking the arrows changes
++        /// the count directly; clicking the number (or typing) opens a real spin box.
++        ///
++        class PrintQueueCopiesDelegate : public QStyledItemDelegate
++        {
++                Q_OBJECT
++
++        public:
++                PrintQueueCopiesDelegate( QObject* parent = nullptr );
++
++                void paint( QPainter* painter,
++                            const QStyleOptionViewItem& option,
++                            const QModelIndex& index ) const override;
++
++                QSize sizeHint( const QStyleOptionViewItem& option,
++                                const QModelIndex& index ) const override;
++
++                QWidget* createEditor( QWidget* parent,
++                                       const QStyleOptionViewItem& option,
++                                       const QModelIndex& index ) const override;
++
++                void setEditorData( QWidget* editor, const QModelIndex& index ) const override;
++
++                void setModelData( QWidget* editor,
++                                   QAbstractItemModel* model,
++                                   const QModelIndex& index ) const override;
++
++                void updateEditorGeometry( QWidget* editor,
++                                           const QStyleOptionViewItem& option,
++                                           const QModelIndex& index ) const override;
++
++        protected:
++                bool editorEvent( QEvent* event,
++                                  QAbstractItemModel* model,
++                                  const QStyleOptionViewItem& option,
++                                  const QModelIndex& index ) override;
++
++        private:
++                static QRect spinRect( const QStyleOptionViewItem& option );
++
++        };
++
++}
++
++
++#endif // PrintQueueModel_hpp
+diff --git a/glabels/PrintView.cpp b/glabels/PrintView.cpp
+index 813d710..687c558 100644
+--- a/glabels/PrintView.cpp
++++ b/glabels/PrintView.cpp
+@@ -212,6 +212,41 @@ namespace glabels
+         /// Print Button Clicked handler
+         ///
+         void PrintView::onPrintButtonClicked()
++        {
++                printTo( mRenderer );
++        }
++
++
++        ///
++        /// Print a queue of records with per-record copy counts
++        ///
++        bool PrintView::printQueue( const QList<model::PageRenderer::QueueItem>& queue )
++        {
++                if ( !mModel )
++                {
++                        return false;
++                }
++
++                model::PageRenderer renderer( mModel );
++                renderer.setStartItem( mergeStartPositionSpin->value() - 1 );
++                renderer.setPrintOutlines( printOutlinesCheck->isChecked() );
++                renderer.setPrintCropMarks( printCropMarksCheck->isChecked() );
++                renderer.setPrintReverse( printReverseCheck->isChecked() );
++                renderer.setPrintQueue( queue );
++
++                if ( renderer.nItems() == 0 )
++                {
++                        return false;
++                }
++
++                return printTo( renderer );
++        }
++
++
++        ///
++        /// Print with renderer to the selected destination
++        ///
++        bool PrintView::printTo( const model::PageRenderer& renderer )
+         {
+                 auto printerName = destinationCombo->currentText();
+                 auto printerInfo = QPrinterInfo::printerInfo( printerName );
+@@ -223,8 +258,9 @@ namespace glabels
+                 if ( isPrinter )
+                 {
+                         printer.setPrinterName( printerName );
+-                        mRenderer.print( &printer );
++                        renderer.print( &printer );
+                         model::Settings::setRecentPrinter( printerName );
++                        return true;
+                 }
+                 else
+                 {
+@@ -249,15 +285,18 @@ namespace glabels
+ 
+                                         if ( msgBox.exec() == QMessageBox::No )
+                                         {
+-                                                return;
++                                                return false;
+                                         }
+                                 }
+ 
+                                 printer.setOutputFileName( fileName );
+                                 printer.setOutputFormat( QPrinter::PdfFormat );
+-                                mRenderer.print( &printer );
++                                renderer.print( &printer );
++                                return true;
+                         }
+                 }
++
++                return false;
+         }
+ 
+ 
+diff --git a/glabels/PrintView.hpp b/glabels/PrintView.hpp
+index 4d9f1ee..38361ec 100644
+--- a/glabels/PrintView.hpp
++++ b/glabels/PrintView.hpp
+@@ -52,6 +52,11 @@ namespace glabels
+                 /////////////////////////////////
+                 void setModel( model::Model* model );
+ 
++                // Print these records, each its own number of copies, to the destination and
++                // with the start position / outline / crop mark / reverse options currently set
++                // on this page.  Returns false if nothing was printed (empty queue, cancelled).
++                bool printQueue( const QList<model::PageRenderer::QueueItem>& queue );
++
+ 
+                 /////////////////////////////////
+                 // Slots
+@@ -70,6 +75,7 @@ namespace glabels
+                 /////////////////////////////////
+         private:
+                 void loadDestinations( const QStringList& printers );
++                bool printTo( const model::PageRenderer& renderer );
+                 QString defaultPdf();
+                 void setDestination( const QString& printerName );
+ 
+diff --git a/glabels/ui/MergeView.ui b/glabels/ui/MergeView.ui
+index 594b123..a9306b9 100644
+--- a/glabels/ui/MergeView.ui
++++ b/glabels/ui/MergeView.ui
+@@ -90,6 +90,13 @@
+       </widget>
+      </item>
+      <item>
++      <widget class="QSplitter" name="recordsSplitter">
++       <property name="orientation">
++        <enum>Qt::Vertical</enum>
++       </property>
++       <property name="childrenCollapsible">
++        <bool>false</bool>
++       </property>
+       <widget class="QGroupBox" name="groupBox_2">
+        <property name="title">
+         <string>Records</string>
+@@ -198,6 +205,84 @@
+         </item>
+        </layout>
+       </widget>
++      <widget class="QGroupBox" name="printQueueGroup">
++       <property name="title">
++        <string>Print queue</string>
++       </property>
++       <layout class="QVBoxLayout" name="printQueueLayout">
++        <item>
++         <widget class="QLabel" name="printQueueHintLabel">
++          <property name="text">
++           <string>The checked records, in order. Set how many copies of each to print.</string>
++          </property>
++          <property name="wordWrap">
++           <bool>true</bool>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QTableView" name="printQueueTableView">
++          <property name="selectionMode">
++           <enum>QAbstractItemView::NoSelection</enum>
++          </property>
++          <property name="editTriggers">
++           <set>QAbstractItemView::EditKeyPressed|QAbstractItemView::AnyKeyPressed</set>
++          </property>
++          <property name="textElideMode">
++           <enum>Qt::ElideRight</enum>
++          </property>
++          <attribute name="horizontalHeaderStretchLastSection">
++           <bool>true</bool>
++          </attribute>
++         </widget>
++        </item>
++        <item>
++         <layout class="QHBoxLayout" name="printQueueButtonLayout">
++          <item>
++           <widget class="QPushButton" name="resetCopiesButton">
++            <property name="toolTip">
++             <string>Set every record in the queue back to 1 copy</string>
++            </property>
++            <property name="text">
++             <string>Reset copies</string>
++            </property>
++           </widget>
++          </item>
++          <item>
++           <spacer name="printQueueSpacer">
++            <property name="orientation">
++             <enum>Qt::Horizontal</enum>
++            </property>
++            <property name="sizeHint" stdset="0">
++             <size>
++              <width>40</width>
++              <height>20</height>
++             </size>
++            </property>
++           </spacer>
++          </item>
++          <item>
++           <widget class="QLabel" name="printQueueTotalLabel">
++            <property name="text">
++             <string notr="true"/>
++            </property>
++           </widget>
++          </item>
++          <item>
++           <widget class="QPushButton" name="printQueueButton">
++            <property name="toolTip">
++             <string>Print the queue now, using the printer and options set on the Print page</string>
++            </property>
++            <property name="text">
++             <string>Print</string>
++            </property>
++           </widget>
++          </item>
++         </layout>
++        </item>
++       </layout>
++      </widget>
++      </widget>
+      </item>
+     </layout>
+    </item>
+diff --git a/model/PageRenderer.cpp b/model/PageRenderer.cpp
+index 2e08487..6dacc79 100644
+--- a/model/PageRenderer.cpp
++++ b/model/PageRenderer.cpp
+@@ -142,6 +142,22 @@ namespace glabels::model
+         }
+ 
+ 
++        void PageRenderer::setPrintQueue( const QList<QueueItem>& queue )
++        {
++                mQueue.clear();
++                for ( const auto& item : queue )
++                {
++                        if ( item.nCopies > 0 )
++                        {
++                                mQueue.append( item );
++                        }
++                }
++                updateNPages();
++
++                emit changed();
++        }
++
++
+         void PageRenderer::setIPage( int iPage )
+         {
+                 mIPage = iPage;
+@@ -179,7 +195,19 @@ namespace glabels::model
+         {
+                 if ( mModel )
+                 {
+-                        if ( !mIsMerge )
++                        if ( !mQueue.isEmpty() )
++                        {
++                                // Print queue: each record its own number of copies, contiguous
++                                mNItems = 0;
++                                for ( const auto& item : mQueue )
++                                {
++                                        mNItems += item.nCopies;
++                                }
++                                mLastItem = mStartItem + mNItems - 1;
++                                mNGroups = mQueue.size();
++                                mNItemsPerGroup = 0;
++                        }
++                        else if ( !mIsMerge )
+                         {
+                                 // Simple project
+                                 mLastItem = mStartItem + mNCopies - 1;
+@@ -270,7 +298,11 @@ namespace glabels::model
+         {
+                 if ( mModel )
+                 {
+-                        if ( !mIsMerge )
++                        if ( !mQueue.isEmpty() )
++                        {
++                                printQueuePage( painter, iPage );
++                        }
++                        else if ( !mIsMerge )
+                         {
+                                 printSimplePage( painter, iPage );
+                         }
+@@ -488,6 +520,59 @@ namespace glabels::model
+         }
+ 
+ 
++        void PageRenderer::printQueuePage( QPainter* painter, int iPage ) const
++        {
++                printCropMarks( painter );
++
++                int iItem = mStartItem;
++                int iCurrentPage = iItem / mNItemsPerPage;
++
++                Variables variables( mModel->constVariables() );
++
++                for ( int iEntry = 0; (iEntry < mQueue.size()) && (iCurrentPage <= iPage); iEntry++ )
++                {
++                        const auto& entry = mQueue[iEntry];
++
++                        for ( int iCopy = 0; (iCopy < entry.nCopies) && (iCurrentPage <= iPage); iCopy++ )
++                        {
++                                if ( iCurrentPage == iPage )
++                                {
++                                        int i = iItem % mNItemsPerPage;
++
++                                        painter->save();
++
++                                        painter->translate( mOrigins[i].x().pt(), mOrigins[i].y().pt() );
++
++                                        painter->save();
++
++                                        clipLabel( painter );
++                                        printLabel( painter, entry.record, variables );
++
++                                        painter->restore();  // From before clip
++
++                                        printOutline( painter );
++
++                                        painter->restore();  // From before translation
++                                }
++
++                                // Next item
++                                iItem++;
++                                iCurrentPage = iItem / mNItemsPerPage;
++
++                                // User variable book keeping (as for un-collated merge copies)
++                                variables.incrementVariablesOnItem();
++                                variables.incrementVariablesOnCopy();
++                                if ( (iItem % mNItemsPerPage) == 0 /* starting a new page */ )
++                                {
++                                        variables.incrementVariablesOnPage();
++                                }
++                        }
++
++                        variables.resetOnCopyVariables();
++                }
++        }
++
++
+         void PageRenderer::printCropMarks( QPainter* painter ) const
+         {
+                 if ( mPrintCropMarks )
+diff --git a/model/PageRenderer.hpp b/model/PageRenderer.hpp
+index 0e3b9e7..7c811d9 100644
+--- a/model/PageRenderer.hpp
++++ b/model/PageRenderer.hpp
+@@ -28,6 +28,7 @@
+ #include "merge/Merge.hpp"
+ #include "merge/Record.hpp"
+ 
++#include <QList>
+ #include <QPainter>
+ #include <QPrinter>
+ #include <QRect>
+@@ -48,6 +49,18 @@ namespace glabels::model
+         {
+                 Q_OBJECT
+ 
++                /////////////////////////////////
++                // Types
++                /////////////////////////////////
++        public:
++                // One entry of a print queue: a merge record and how many copies of it to print
++                struct QueueItem
++                {
++                        merge::Record record;
++                        int           nCopies{ 1 };
++                };
++
++
+                 /////////////////////////////////
+                 // Life Cycle
+                 /////////////////////////////////
+@@ -68,6 +81,12 @@ namespace glabels::model
+                 void setPrintOutlines( bool printOutlinesFlag );
+                 void setPrintCropMarks( bool printCropMarksFlag );
+                 void setPrintReverse( bool printReverseFlag );
++
++                // Print exactly these records, each nCopies times, in order and contiguously from
++                // the start item.  While a queue is set it replaces the selected records and the
++                // copies/collate/group settings.  An empty queue restores normal behaviour.
++                void setPrintQueue( const QList<QueueItem>& queue );
++
+                 void setIPage( int iPage );
+                 int nItems() const;
+                 int nPages() const;
+@@ -99,6 +118,7 @@ namespace glabels::model
+                 void printSimplePage( QPainter* painter, int iPage ) const;
+                 void printCollatedMergePage( QPainter* painter, int iPage ) const;
+                 void printUnCollatedMergePage( QPainter* painter, int iPage ) const;
++                void printQueuePage( QPainter* painter, int iPage ) const;
+                 void printCropMarks( QPainter* painter ) const;
+                 void printOutline( QPainter* painter ) const;
+                 void clipLabel( QPainter* painter ) const;
+@@ -132,6 +152,8 @@ namespace glabels::model
+                 bool              mPrintCropMarks{ false };
+                 bool              mPrintReverse{ false };
+ 
++                QList<QueueItem>  mQueue;
++
+                 QVector<Point>    mOrigins;
+         };
+ 
+diff --git a/model/unit_tests/CMakeLists.txt b/model/unit_tests/CMakeLists.txt
+index 514b266..babb195 100644
+--- a/model/unit_tests/CMakeLists.txt
++++ b/model/unit_tests/CMakeLists.txt
+@@ -105,4 +105,12 @@ if (Qt6Test_FOUND)
+   target_link_libraries (TestStrUtil Model Qt6::Test)
+   add_test (NAME StrUtil COMMAND TestStrUtil)
+ 
++  #=======================================
++  # Test PageRenderer class
++  #=======================================
++  qt6_wrap_cpp (TestPageRenderer_moc_sources TestPageRenderer.hpp)
++  add_executable (TestPageRenderer TestPageRenderer.cpp ${TestPageRenderer_moc_sources})
++  target_link_libraries (TestPageRenderer Model Qt6::Test)
++  add_test (NAME PageRenderer COMMAND TestPageRenderer)
++
+ endif (Qt6Test_FOUND)
+diff --git a/model/unit_tests/TestPageRenderer.cpp b/model/unit_tests/TestPageRenderer.cpp
+new file mode 100644
+index 0000000..cedbf40
+--- /dev/null
++++ b/model/unit_tests/TestPageRenderer.cpp
+@@ -0,0 +1,184 @@
++//  TestPageRenderer.cpp
++//
++//  Copyright (C) 2026  gLabels-qt contributors
++//
++//  This file is part of gLabels-qt.
++//
++//  gLabels-qt is free software: you can redistribute it and/or modify
++//  it under the terms of the GNU General Public License as published by
++//  the Free Software Foundation, either version 3 of the License, or
++//  (at your option) any later version.
++//
++//  gLabels-qt is distributed in the hope that it will be useful,
++//  but WITHOUT ANY WARRANTY; without even the implied warranty of
++//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++//  GNU General Public License for more details.
++//
++//  You should have received a copy of the GNU General Public License
++//  along with gLabels-qt.  If not, see <http://www.gnu.org/licenses/>.
++//
++
++#include "TestPageRenderer.hpp"
++
++#include "model/FrameRect.hpp"
++#include "model/Layout.hpp"
++#include "model/Model.hpp"
++#include "model/ModelBoxObject.hpp"
++#include "model/PageRenderer.hpp"
++#include "model/Settings.hpp"
++#include "model/Template.hpp"
++#include "model/Version.hpp"
++
++#include "merge/Factory.hpp"
++#include "merge/TextCsvKeys.hpp"
++
++#include <QImage>
++#include <QPainter>
++#include <QTemporaryDir>
++
++
++QTEST_MAIN(TestPageRenderer)
++
++using namespace glabels;
++using namespace glabels::model;
++
++
++namespace
++{
++        // Page 300 x 400 pt with 2 x 3 = 6 labels of 120 x 100 pt
++        const int    PAGE_W = 300;
++        const int    PAGE_H = 400;
++        const int    N_PER_PAGE = 6;
++
++        // Render one page and report which label positions have ink on them
++        QList<bool> occupied( const PageRenderer& renderer, const Model& model, int iPage )
++        {
++                QImage image( PAGE_W, PAGE_H, QImage::Format_RGB32 );
++                image.fill( Qt::white );
++                {
++                        QPainter painter( &image );
++                        renderer.printPage( &painter, iPage );
++                }
++
++                QList<bool> result;
++                auto origins = model.frame()->getOrigins();
++                for ( const auto& origin : origins )
++                {
++                        bool ink = false;
++                        int x0 = int( origin.x().pt() ) + 10;
++                        int y0 = int( origin.y().pt() ) + 10;
++                        for ( int y = y0; (y < y0 + 30) && !ink; y++ )
++                        {
++                                for ( int x = x0; (x < x0 + 30) && !ink; x++ )
++                                {
++                                        ink = image.pixel( x, y ) != qRgb( 255, 255, 255 );
++                                }
++                        }
++                        result.append( ink );
++                }
++                return result;
++        }
++
++        QList<bool> cells( std::initializer_list<int> filled )
++        {
++                QList<bool> result( N_PER_PAGE, false );
++                for ( int i : filled )
++                {
++                        result[i] = true;
++                }
++                return result;
++        }
++}
++
++
++void TestPageRenderer::initTestCase()
++{
++        QCoreApplication::setOrganizationName( Version::ORGANIZATION_NAME );
++
++        Settings::init();
++        merge::Factory::init();
++}
++
++
++void TestPageRenderer::printQueue()
++{
++        QTemporaryDir dir;
++        QString csv = dir.filePath( "data.csv" );
++        {
++                QFile file( csv );
++                QVERIFY( file.open( QIODevice::WriteOnly | QIODevice::Text ) );
++                file.write( "id,name\nA1,one\nA2,two\nA3,three\nA4,four\nA5,five\n" );
++        }
++
++        Model model;
++
++        Template tmplate( "Test Brand", "part", "desc", "testPaperId", PAGE_W, PAGE_H );
++        FrameRect frame( 120, 100, 0, 0, 0, "rect1" );
++        frame.addLayout( Layout( 2, 3, 20, 20, 140, 120 ) );
++        tmplate.addFrame( frame );
++        model.setTmplate( tmplate );
++
++        // A filled box covering the label, so every printed label leaves ink
++        ColorNode black( Qt::black );
++        model.addObject( new ModelBoxObject( 0, 0, 120, 100, false, 1, black, black ) );
++
++        auto* merge = merge::Factory::createMerge( merge::TextCsvKeys::id() );
++        model.setMerge( merge );
++        model.merge()->setSource( csv );
++        QCOMPARE( model.merge()->recordList().size(), 5 );
++        QCOMPARE( model.frame()->nLabels(), N_PER_PAGE );
++
++        const auto& records = model.merge()->recordList();
++
++        PageRenderer renderer( &model );
++        renderer.setNCopies( 1 );
++        renderer.setStartItem( 0 );
++        renderer.setAreGroupsContiguous( true );   // the Print page's default
++
++        // Normal behaviour: every selected record once
++        QCOMPARE( renderer.nItems(), 5 );
++        QCOMPARE( renderer.nPages(), 1 );
++
++        // Queue: 3 + 2 + 1 copies; zero-copy entries are dropped
++        QList<PageRenderer::QueueItem> queue = {
++                { records[0], 3 },
++                { records[2], 2 },
++                { records[3], 0 },
++                { records[4], 1 },
++        };
++        renderer.setPrintQueue( queue );
++        QCOMPARE( renderer.nItems(), 6 );
++        QCOMPARE( renderer.nPages(), 1 );
++        QCOMPARE( occupied( renderer, model, 0 ), cells( { 0, 1, 2, 3, 4, 5 } ) );
++
++        // Starting at label 3 (index 2): 4 on page 1, 2 on page 2
++        renderer.setStartItem( 2 );
++        QCOMPARE( renderer.nItems(), 6 );
++        QCOMPARE( renderer.nPages(), 2 );
++        QCOMPARE( occupied( renderer, model, 0 ), cells( { 2, 3, 4, 5 } ) );
++        QCOMPARE( occupied( renderer, model, 1 ), cells( { 0, 1 } ) );
++
++        // The copies/collate/group settings do not apply to a queue
++        renderer.setNCopies( 4 );
++        renderer.setIsCollated( true );
++        renderer.setAreGroupsContiguous( false );
++        QCOMPARE( renderer.nItems(), 6 );
++        QCOMPARE( renderer.nPages(), 2 );
++
++        // Large counts span pages
++        renderer.setStartItem( 0 );
++        renderer.setPrintQueue( { { records[1], 13 } } );
++        QCOMPARE( renderer.nItems(), 13 );
++        QCOMPARE( renderer.nPages(), 3 );
++        QCOMPARE( occupied( renderer, model, 2 ), cells( { 0 } ) );
++
++        // An empty (or all-zero) queue restores normal behaviour
++        renderer.setNCopies( 1 );
++        renderer.setIsCollated( false );
++        renderer.setAreGroupsContiguous( true );
++        renderer.setPrintQueue( { { records[1], 0 } } );
++        QCOMPARE( renderer.nItems(), 5 );
++        renderer.setPrintQueue( {} );
++        QCOMPARE( renderer.nItems(), 5 );
++        QCOMPARE( renderer.nPages(), 1 );
++}
+diff --git a/model/unit_tests/TestPageRenderer.hpp b/model/unit_tests/TestPageRenderer.hpp
+new file mode 100644
+index 0000000..fcd8ad3
+--- /dev/null
++++ b/model/unit_tests/TestPageRenderer.hpp
+@@ -0,0 +1,31 @@
++//  TestPageRenderer.hpp
++//
++//  Copyright (C) 2026  gLabels-qt contributors
++//
++//  This file is part of gLabels-qt.
++//
++//  gLabels-qt is free software: you can redistribute it and/or modify
++//  it under the terms of the GNU General Public License as published by
++//  the Free Software Foundation, either version 3 of the License, or
++//  (at your option) any later version.
++//
++//  gLabels-qt is distributed in the hope that it will be useful,
++//  but WITHOUT ANY WARRANTY; without even the implied warranty of
++//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++//  GNU General Public License for more details.
++//
++//  You should have received a copy of the GNU General Public License
++//  along with gLabels-qt.  If not, see <http://www.gnu.org/licenses/>.
++//
++
++#include <QtTest/QtTest>
++
++
++class TestPageRenderer : public QObject
++{
++        Q_OBJECT
++
++private slots:
++        void initTestCase();
++        void printQueue();
++};
